@@ -114,6 +114,65 @@ describe('OBL Support', () => {
     expect(event.action).toBe(':home');
   });
 
+  test('should export navigate button presses as button events with target action', () => {
+    const entries = [
+      {
+        id: '1',
+        source: 'OBL',
+        content: 'drinks',
+        occurrences: [
+          {
+            timestamp: new Date('2023-01-01T12:00:00Z'),
+            intent: AACSemanticIntent.NAVIGATE_TO,
+            category: AACSemanticCategory.NAVIGATION,
+            type: 'button' as const,
+            buttonId: 'btn-nav',
+            boardId: 'board-source',
+            pageId: 'page-source',
+            spoken: false,
+            actions: [{ action: ':open_board', destination_board_id: 'drinks-page' }],
+          },
+        ],
+      },
+    ];
+
+    const obl = OblUtil.fromHistoryEntries(entries as any, 'user1');
+    const event = obl.sessions[0].events[0] as any;
+
+    expect(event.type).toBe('button');
+    expect(event.label).toBe('drinks');
+    expect(event.spoken).toBe(false);
+    expect(event.button_id).toBe('btn-nav');
+    expect(event.board_id).toBe('board-source');
+    expect(event.actions).toEqual([{ action: ':open_board', destination_board_id: 'drinks-page' }]);
+  });
+
+  test('should export non-button navigate occurrences as :open_board actions', () => {
+    const entries = [
+      {
+        id: '1',
+        source: 'Grid',
+        content: 'drinks',
+        occurrences: [
+          {
+            timestamp: new Date('2023-01-01T12:00:00Z'),
+            intent: AACSemanticIntent.NAVIGATE_TO,
+            category: AACSemanticCategory.NAVIGATION,
+            type: 'action' as const,
+            boardId: 'drinks-page',
+          },
+        ],
+      },
+    ];
+
+    const obl = OblUtil.fromHistoryEntries(entries as any, 'user1');
+    const event = obl.sessions[0].events[0] as any;
+
+    expect(event.type).toBe('action');
+    expect(event.action).toBe(':open_board');
+    expect(event.destination_board_id).toBe('drinks-page');
+  });
+
   test('should anonymize data correctly', () => {
     const obl = JSON.parse(JSON.stringify(sampleOBL)) as any;
     obl.user_name = 'Will Wade';

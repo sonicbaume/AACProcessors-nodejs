@@ -132,7 +132,11 @@ export class OblUtil {
         } else if (intent === (AACSemanticIntent.GO_HOME as string)) {
           oblType = 'action';
           actionStr = ':home';
-        } else if (intent === (AACSemanticIntent.NAVIGATE_TO as string)) {
+        } else if (intent === (AACSemanticIntent.NAVIGATE_TO as string) && oblType !== 'button') {
+          // A user-generated button that navigates is a button event carrying
+          // an :open_board action (with its destination) in actions, not a
+          // standalone action event. Only occurrences that are not button
+          // events become :open_board action events here.
           oblType = 'action';
           actionStr = ':open_board';
         } else if (intent === (AACSemanticIntent.GO_BACK as string)) {
@@ -174,10 +178,13 @@ export class OblUtil {
             text: entry.content,
           } as OblUtteranceEvent);
         } else if (oblType === 'action') {
+          const actionDestination = occ.actions?.find(
+            (a) => a?.destination_board_id
+          )?.destination_board_id;
           events.push({
             ...common,
             action: actionStr || entry.content,
-            destination_board_id: occ.boardId || undefined,
+            destination_board_id: actionDestination || occ.boardId || undefined,
             text: intent === (AACSemanticIntent.SPEAK_TEXT as string) ? entry.content : undefined,
           } as OblActionEvent);
         } else if (oblType === 'note') {
