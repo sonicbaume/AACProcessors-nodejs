@@ -19,7 +19,7 @@ import { generateCloneId } from '../utilities/analytics/utils/idGenerator';
 import { detectCasing, isNumericOrEmpty } from '../core/stringCasing';
 import { TouchChatValidator } from '../validation/touchChatValidator';
 import { ValidationResult } from '../validation/validationTypes';
-import { ProcessorInput, isNodeRuntime } from '../utils/io';
+import { encodeBase64, ProcessorInput, isNodeRuntime } from '../utils/io';
 import {
   extractAllButtonsForTranslation,
   validateTranslationResults,
@@ -50,6 +50,87 @@ interface TouchChatButton {
   button_style_id: number;
   pronunciation: string | null;
   skin_tone_override: number | null;
+}
+
+interface TouchChatSymbolImage {
+  id: string;
+  dataUrl: string;
+  contentType: string;
+  extension: string;
+  width?: number;
+  height?: number;
+}
+
+function detectTouchChatImageType(
+  data: Uint8Array
+): { contentType: string; extension: string } | null {
+  if (
+    data.length >= 8 &&
+    data[0] === 0x89 &&
+    data[1] === 0x50 &&
+    data[2] === 0x4e &&
+    data[3] === 0x47
+  ) {
+    return { contentType: 'image/png', extension: 'png' };
+  }
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
+    return { contentType: 'image/jpeg', extension: 'jpg' };
+  }
+  if (
+    data.length >= 6 &&
+    data[0] === 0x47 &&
+    data[1] === 0x49 &&
+    data[2] === 0x46 &&
+    data[3] === 0x38
+  ) {
+    return { contentType: 'image/gif', extension: 'gif' };
+  }
+  if (
+    data.length >= 12 &&
+    data[0] === 0x52 &&
+    data[1] === 0x49 &&
+    data[2] === 0x46 &&
+    data[3] === 0x46 &&
+    data[8] === 0x57 &&
+    data[9] === 0x45 &&
+    data[10] === 0x42 &&
+    data[11] === 0x50
+  ) {
+    return { contentType: 'image/webp', extension: 'webp' };
+  }
+  if (data.length >= 2 && data[0] === 0x42 && data[1] === 0x4d) {
+    return { contentType: 'image/bmp', extension: 'bmp' };
+  }
+  return null;
+}
+
+function loadTouchChatSymbolImages(
+  imageRows: Array<{
+    rid: string;
+    width?: number | null;
+    height?: number | null;
+    data?: Uint8Array | Buffer | null;
+  }>
+): Map<string, TouchChatSymbolImage> {
+  const images = new Map<string, TouchChatSymbolImage>();
+
+  for (const row of imageRows) {
+    if (!row.rid || !row.data) continue;
+    const bytes = row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data);
+    const detected = detectTouchChatImageType(bytes);
+    if (!detected) continue;
+    const dataUrl = `data:${detected.contentType};base64,${encodeBase64(bytes)}`;
+    images.set(row.rid, {
+      id: row.rid,
+      dataUrl,
+      contentType: detected.contentType,
+      extension: detected.extension,
+      width: row.width ?? undefined,
+      height: row.height ?? undefined,
+    });
+  }
+
+  return images;
 }
 
 interface TouchChatPage {
@@ -170,6 +251,48 @@ class TouchChatProcessor extends BaseProcessor {
         sqliteAdapter: this.options.sqliteAdapter,
       });
       const db = openResult.db;
+
+      // Load embedded symbol images from Images.c4s if present
+      const symbolImages = new Map<string, TouchChatSymbolImage>();
+      const symbolLinkRids = new Map<number, string>();
+      try {
+        const symbolLinkRows = await sqliteAll<{ id: number; rid: string }>(
+          db,
+          'SELECT id, rid FROM symbol_links'
+        );
+        for (const link of symbolLinkRows) {
+          symbolLinkRids.set(link.id, link.rid);
+        }
+      } catch (_e) {
+        // Older or minimal TouchChat databases may not include symbol_links
+      }
+      const imagesEntry = zip.listFiles().find((name) => name.toLowerCase().endsWith('.c4s'));
+      if (imagesEntry) {
+        let imagesOpenResult: SqliteOpenResult | null = null;
+        try {
+          const imagesBuffer = await zip.readFile(imagesEntry);
+          imagesOpenResult = await openSqliteDatabase(imagesBuffer, {
+            readonly: true,
+            fileAdapter: this.options.fileAdapter,
+            sqliteAdapter: this.options.sqliteAdapter,
+          });
+          const imageRows = await sqliteAll<{
+            rid: string;
+            width?: number | null;
+            height?: number | null;
+            data?: Uint8Array | Buffer | null;
+          }>(imagesOpenResult.db, 'SELECT rid, width, height, data FROM symbols');
+          for (const [rid, image] of loadTouchChatSymbolImages(imageRows)) {
+            symbolImages.set(rid, image);
+          }
+        } catch (_e) {
+          // Ignore missing or invalid image database and continue loading structure
+        } finally {
+          if (imagesOpenResult) {
+            await closeSqliteDatabase(imagesOpenResult);
+          }
+        }
+      }
 
       // Step 3: Create tree and load pages
       const tree = new AACTree();
@@ -302,6 +425,11 @@ class TouchChatProcessor extends BaseProcessor {
           }
 
           const style = buttonStyles.get(cell.button_style_id);
+          const symbolRid =
+            cell.symbol_link_id != null
+              ? symbolLinkRids.get(Number(cell.symbol_link_id))
+              : undefined;
+          const symbolImage = symbolRid ? symbolImages.get(symbolRid) : undefined;
           // Create semantic action for TouchChat button
           const semanticAction: AACSemanticAction = {
             category: AACSemanticCategory.COMMUNICATION,
@@ -324,6 +452,9 @@ class TouchChatProcessor extends BaseProcessor {
             id: String(cell.id),
             label: cell.label || '',
             message: cell.message || '',
+            image: symbolImage?.dataUrl,
+            resolvedImageEntry: symbolImage?.id,
+            parameters: symbolImage ? { image_id: symbolImage.id } : undefined,
             semanticAction: semanticAction,
             semantic_id:
               ((cell.symbol_link_id || cell.symbolLinkId) as string | undefined) || undefined, // Extract semantic_id from symbol_link_id
@@ -479,6 +610,11 @@ class TouchChatProcessor extends BaseProcessor {
         );
         pageButtons.forEach((btnRow) => {
           const style = buttonStyles.get(btnRow.button_style_id);
+          const symbolRid =
+            btnRow.symbol_link_id != null
+              ? symbolLinkRids.get(Number(btnRow.symbol_link_id))
+              : undefined;
+          const symbolImage = symbolRid ? symbolImages.get(symbolRid) : undefined;
           // Create semantic action for TouchChat button
           const semanticAction: AACSemanticAction = {
             category: AACSemanticCategory.COMMUNICATION,
@@ -500,6 +636,9 @@ class TouchChatProcessor extends BaseProcessor {
             id: String(btnRow.id),
             label: btnRow.label || '',
             message: btnRow.message || '',
+            image: symbolImage?.dataUrl,
+            resolvedImageEntry: symbolImage?.id,
+            parameters: symbolImage ? { image_id: symbolImage.id } : undefined,
             semanticAction: semanticAction,
             visibility: mapTouchChatVisibility(btnRow.visible),
             // Note: TouchChat does not use scan blocks in the file
@@ -633,6 +772,31 @@ class TouchChatProcessor extends BaseProcessor {
         if (rootPageId) {
           tree.rootId = rootPageId;
           tree.metadata.defaultHomePageId = rootPageId;
+        }
+      }
+
+      // Attach referenced symbol images to each page in the OBF-compatible shape.
+      for (const page of Object.values(tree.pages)) {
+        const pageImages = new Map<string, TouchChatSymbolImage>();
+        for (const button of page.buttons) {
+          const imageId = button.parameters?.image_id as string | undefined;
+          if (!imageId) continue;
+          const image = symbolImages.get(imageId);
+          if (!image) continue;
+          pageImages.set(imageId, image);
+          if (!button.image) button.image = image.dataUrl;
+          if (!button.resolvedImageEntry) button.resolvedImageEntry = image.id;
+        }
+        if (pageImages.size > 0) {
+          page.images = Array.from(pageImages.values()).map((image) => ({
+            id: image.id,
+            content_type: image.contentType,
+            width: image.width,
+            height: image.height,
+            path: `${image.id}.${image.extension}`,
+            data: image.dataUrl,
+            url: image.dataUrl,
+          }));
         }
       }
 
