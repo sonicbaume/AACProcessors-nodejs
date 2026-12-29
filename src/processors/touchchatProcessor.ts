@@ -120,7 +120,7 @@ function loadTouchChatSymbolImages(
     const detected = detectTouchChatImageType(bytes);
     if (!detected) continue;
     const dataUrl = `data:${detected.contentType};base64,${encodeBase64(bytes)}`;
-    images.set(row.rid, {
+    images.set(row.rid.trim().toLowerCase(), {
       id: row.rid,
       dataUrl,
       contentType: detected.contentType,
@@ -131,6 +131,14 @@ function loadTouchChatSymbolImages(
   }
 
   return images;
+}
+
+function getTouchChatSymbolImage(
+  images: Map<string, TouchChatSymbolImage>,
+  rid: string | undefined
+): TouchChatSymbolImage | undefined {
+  if (!rid) return undefined;
+  return images.get(rid.trim().toLowerCase());
 }
 
 interface TouchChatPage {
@@ -255,6 +263,7 @@ class TouchChatProcessor extends BaseProcessor {
       // Load embedded symbol images from Images.c4s if present
       const symbolImages = new Map<string, TouchChatSymbolImage>();
       const symbolLinkRids = new Map<number, string>();
+      const resourceRids = new Map<number, string>();
       try {
         const symbolLinkRows = await sqliteAll<{ id: number; rid: string }>(
           db,
@@ -265,6 +274,17 @@ class TouchChatProcessor extends BaseProcessor {
         }
       } catch (_e) {
         // Older or minimal TouchChat databases may not include symbol_links
+      }
+      try {
+        const resourceRows = await sqliteAll<{ id: number; rid: string }>(
+          db,
+          'SELECT id, rid FROM resources'
+        );
+        for (const resource of resourceRows) {
+          resourceRids.set(resource.id, resource.rid);
+        }
+      } catch (_e) {
+        // Very old exports may not include resource rids
       }
       const imagesEntry = zip.listFiles().find((name) => name.toLowerCase().endsWith('.c4s'));
       if (imagesEntry) {
@@ -429,7 +449,11 @@ class TouchChatProcessor extends BaseProcessor {
             cell.symbol_link_id != null
               ? symbolLinkRids.get(Number(cell.symbol_link_id))
               : undefined;
-          const symbolImage = symbolRid ? symbolImages.get(symbolRid) : undefined;
+          const resourceRid =
+            cell.resource_id != null ? resourceRids.get(Number(cell.resource_id)) : undefined;
+          const symbolImage =
+            getTouchChatSymbolImage(symbolImages, symbolRid) ??
+            getTouchChatSymbolImage(symbolImages, resourceRid);
           // Create semantic action for TouchChat button
           const semanticAction: AACSemanticAction = {
             category: AACSemanticCategory.COMMUNICATION,
@@ -614,7 +638,11 @@ class TouchChatProcessor extends BaseProcessor {
             btnRow.symbol_link_id != null
               ? symbolLinkRids.get(Number(btnRow.symbol_link_id))
               : undefined;
-          const symbolImage = symbolRid ? symbolImages.get(symbolRid) : undefined;
+          const resourceRid =
+            btnRow.resource_id != null ? resourceRids.get(Number(btnRow.resource_id)) : undefined;
+          const symbolImage =
+            getTouchChatSymbolImage(symbolImages, symbolRid) ??
+            getTouchChatSymbolImage(symbolImages, resourceRid);
           // Create semantic action for TouchChat button
           const semanticAction: AACSemanticAction = {
             category: AACSemanticCategory.COMMUNICATION,
@@ -781,7 +809,7 @@ class TouchChatProcessor extends BaseProcessor {
         for (const button of page.buttons) {
           const imageId = button.parameters?.image_id as string | undefined;
           if (!imageId) continue;
-          const image = symbolImages.get(imageId);
+          const image = getTouchChatSymbolImage(symbolImages, imageId);
           if (!image) continue;
           pageImages.set(imageId, image);
           if (!button.image) button.image = image.dataUrl;

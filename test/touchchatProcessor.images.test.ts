@@ -92,7 +92,7 @@ describe('TouchChatProcessor embedded images', () => {
             VALUES (1, 1, 'Home', 1, 1);
           INSERT INTO button_styles (id) VALUES (1);
           INSERT INTO page_styles (id) VALUES (1);
-          INSERT INTO symbol_links (id, rid, feature) VALUES (1, '{SYM_RID}', 145);
+          INSERT INTO symbol_links (id, rid, feature) VALUES (1, '{sym_rid}', 145);
           INSERT INTO buttons (id, resource_id, label, message, symbol_link_id, visible, button_style_id)
             VALUES (1, 2, 'Apple', 'Apple', 1, 1, 1);
           INSERT INTO button_boxes (id, resource_id, layout_x, layout_y) VALUES (1, 3, 4, 2);
