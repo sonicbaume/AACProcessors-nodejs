@@ -184,8 +184,12 @@ function intToHex(colorInt: number | null | undefined): string | undefined {
   if (colorInt === null || typeof colorInt === 'undefined') {
     return undefined;
   }
-  // Assuming the color is in ARGB format, we mask out the alpha channel
-  return `#${(colorInt & 0x00ffffff).toString(16).padStart(6, '0')}`;
+  // TouchChat stores colors as Windows COLORREF values (0x00BBGGRR).
+  const value = colorInt & 0x00ffffff;
+  const r = value & 0xff;
+  const g = (value >>> 8) & 0xff;
+  const b = (value >>> 16) & 0xff;
+  return `#${[r, g, b].map((component) => component.toString(16).padStart(2, '0')).join('')}`;
 }
 
 /**
@@ -1183,11 +1187,15 @@ class TouchChatProcessor extends BaseProcessor {
       await sqliteRun(db, 'INSERT INTO button_styles (id) VALUES (1)');
       await sqliteRun(db, 'INSERT INTO page_styles (id) VALUES (1)');
 
-      // Helper function to convert hex color to integer
+      // Helper function to convert CSS RGB hex color to TouchChat's COLORREF (0x00BBGGRR)
       const hexToInt = (hexColor?: string): number | null => {
         if (!hexColor) return null;
         const hex = hexColor.replace('#', '');
-        return parseInt(hex, 16);
+        const rgb = parseInt(hex.slice(-6), 16) & 0x00ffffff;
+        const r = (rgb >>> 16) & 0xff;
+        const g = (rgb >>> 8) & 0xff;
+        const b = rgb & 0xff;
+        return r | (g << 8) | (b << 16);
       };
 
       // Insert pages and buttons using the proper schema

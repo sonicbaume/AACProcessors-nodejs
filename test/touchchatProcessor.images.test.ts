@@ -90,7 +90,7 @@ describe('TouchChatProcessor embedded images', () => {
           INSERT INTO resources (id, rid, name, type) VALUES (3, '{BOX_RID}', 'Box', 4);
           INSERT INTO pages (id, resource_id, name, page_style_id, button_style_id)
             VALUES (1, 1, 'Home', 1, 1);
-          INSERT INTO button_styles (id) VALUES (1);
+          INSERT INTO button_styles (id, body_color) VALUES (1, 30960);
           INSERT INTO page_styles (id) VALUES (1);
           INSERT INTO symbol_links (id, rid, feature) VALUES (1, '{sym_rid}', 145);
           INSERT INTO buttons (id, resource_id, label, message, symbol_link_id, visible, button_style_id)
@@ -147,6 +147,7 @@ describe('TouchChatProcessor embedded images', () => {
       const button = page.buttons.find((candidate) => candidate.label === 'Apple');
 
       expect(button).toBeDefined();
+      expect(button?.style?.backgroundColor).toBe('#f07800');
       expect(page.grid).toHaveLength(2);
       expect(page.grid[0]).toHaveLength(4);
       expect(button?.image).toMatch(/^data:image\/png;base64,/);
@@ -160,6 +161,14 @@ describe('TouchChatProcessor embedded images', () => {
         data: button?.image,
         url: button?.image,
       });
+
+      const roundTripPath = path.join(tempDir, 'roundtrip.ce');
+      await processor.saveFromTree(tree, roundTripPath);
+      const reloaded = await new TouchChatProcessor().loadIntoTree(roundTripPath);
+      const reloadedButton = Object.values(reloaded.pages)
+        .flatMap((reloadedPage) => reloadedPage.buttons)
+        .find((candidate) => candidate.label === 'Apple');
+      expect(reloadedButton?.style?.backgroundColor).toBe('#f07800');
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
