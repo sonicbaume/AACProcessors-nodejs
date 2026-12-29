@@ -263,7 +263,6 @@ class TouchChatProcessor extends BaseProcessor {
       // Load embedded symbol images from Images.c4s if present
       const symbolImages = new Map<string, TouchChatSymbolImage>();
       const symbolLinkRids = new Map<number, string>();
-      const resourceRids = new Map<number, string>();
       try {
         const symbolLinkRows = await sqliteAll<{ id: number; rid: string }>(
           db,
@@ -274,17 +273,6 @@ class TouchChatProcessor extends BaseProcessor {
         }
       } catch (_e) {
         // Older or minimal TouchChat databases may not include symbol_links
-      }
-      try {
-        const resourceRows = await sqliteAll<{ id: number; rid: string }>(
-          db,
-          'SELECT id, rid FROM resources'
-        );
-        for (const resource of resourceRows) {
-          resourceRids.set(resource.id, resource.rid);
-        }
-      } catch (_e) {
-        // Very old exports may not include resource rids
       }
       const imagesEntry = zip.listFiles().find((name) => name.toLowerCase().endsWith('.c4s'));
       if (imagesEntry) {
@@ -449,11 +437,7 @@ class TouchChatProcessor extends BaseProcessor {
             cell.symbol_link_id != null
               ? symbolLinkRids.get(Number(cell.symbol_link_id))
               : undefined;
-          const resourceRid =
-            cell.resource_id != null ? resourceRids.get(Number(cell.resource_id)) : undefined;
-          const symbolImage =
-            getTouchChatSymbolImage(symbolImages, symbolRid) ??
-            getTouchChatSymbolImage(symbolImages, resourceRid);
+          const symbolImage = getTouchChatSymbolImage(symbolImages, symbolRid);
           // Create semantic action for TouchChat button
           const semanticAction: AACSemanticAction = {
             category: AACSemanticCategory.COMMUNICATION,
@@ -638,11 +622,7 @@ class TouchChatProcessor extends BaseProcessor {
             btnRow.symbol_link_id != null
               ? symbolLinkRids.get(Number(btnRow.symbol_link_id))
               : undefined;
-          const resourceRid =
-            btnRow.resource_id != null ? resourceRids.get(Number(btnRow.resource_id)) : undefined;
-          const symbolImage =
-            getTouchChatSymbolImage(symbolImages, symbolRid) ??
-            getTouchChatSymbolImage(symbolImages, resourceRid);
+          const symbolImage = getTouchChatSymbolImage(symbolImages, symbolRid);
           // Create semantic action for TouchChat button
           const semanticAction: AACSemanticAction = {
             category: AACSemanticCategory.COMMUNICATION,
