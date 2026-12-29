@@ -147,6 +147,8 @@ describe('TouchChatProcessor embedded images', () => {
       const button = page.buttons.find((candidate) => candidate.label === 'Apple');
 
       expect(button).toBeDefined();
+      expect(page.grid).toHaveLength(2);
+      expect(page.grid[0]).toHaveLength(4);
       expect(button?.image).toMatch(/^data:image\/png;base64,/);
       expect(button?.parameters?.image_id).toBe('{SYM_RID}');
       expect(page.images).toHaveLength(1);

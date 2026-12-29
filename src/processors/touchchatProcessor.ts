@@ -505,8 +505,38 @@ class TouchChatProcessor extends BaseProcessor {
           size_y: number;
         }>(db, 'SELECT * FROM button_box_instances');
 
-        // Create a map to track page grid layouts
+        // Create maps for page grid sizes and layouts
+        const pageGridSizes = new Map<string, { rows: number; cols: number }>();
         const pageGrids = new Map<string, Array<Array<AACButton | null>>>();
+
+        boxInstances.forEach((instance) => {
+          const pageId = numericToRid.get(instance.page_id) || String(instance.page_id);
+          const page = tree.getPage(pageId);
+          const boxData = buttonBoxes.get(instance.button_box_id);
+          if (!page || !boxData) return;
+          const boxX = Number(instance.position_x) || 0;
+          const boxY = Number(instance.position_y) || 0;
+          const boxWidth = boxData.layoutX;
+          const current = pageGridSizes.get(pageId) ?? { rows: 0, cols: 0 };
+          let rows = Math.max(current.rows, boxY + boxData.layoutY);
+          let cols = Math.max(current.cols, boxX + boxWidth);
+          for (const { location, spanX, spanY } of boxData.buttons) {
+            const safeLocation = Number(location) || 0;
+            const buttonX = boxX + (safeLocation % boxWidth);
+            const buttonY = boxY + Math.floor(safeLocation / boxWidth);
+            rows = Math.max(rows, buttonY + (Number(spanY) || 1));
+            cols = Math.max(cols, buttonX + (Number(spanX) || 1));
+          }
+          pageGridSizes.set(pageId, { rows, cols });
+        });
+
+        pageGridSizes.forEach(({ rows, cols }, pageId) => {
+          const grid: Array<Array<AACButton | null>> = [];
+          for (let r = 0; r < Math.max(1, rows); r++) {
+            grid[r] = new Array(Math.max(1, cols)).fill(null);
+          }
+          pageGrids.set(pageId, grid);
+        });
 
         boxInstances.forEach((instance) => {
           // Use mapped string ID if available, otherwise use numeric ID as string
@@ -514,22 +544,11 @@ class TouchChatProcessor extends BaseProcessor {
           const page = tree.getPage(pageId);
           const boxData = buttonBoxes.get(instance.button_box_id);
           if (page && boxData) {
-            // Initialize page grid if not exists (assume max 10x10 grid)
-            if (!pageGrids.has(pageId)) {
-              const grid: Array<Array<AACButton | null>> = [];
-              for (let r = 0; r < 10; r++) {
-                grid[r] = new Array(10).fill(null);
-              }
-              pageGrids.set(pageId, grid);
-            }
-
             const pageGrid = pageGrids.get(pageId);
             if (!pageGrid) return;
             const boxX = Number(instance.position_x) || 0;
             const boxY = Number(instance.position_y) || 0;
             const boxWidth = boxData.layoutX; // Use layout_x from button_boxes, not size_x from instance
-            // boxHeight not currently used but kept for future span calculations
-            // const boxHeight = boxData.layoutY;
 
             boxData.buttons.forEach(({ button, location, spanX, spanY }) => {
               const safeLocation = Number(location) || 0;
@@ -553,10 +572,11 @@ class TouchChatProcessor extends BaseProcessor {
               page._loadButton(button);
 
               // Place button in grid (handle span)
-              for (let r = absoluteY; r < absoluteY + safeSpanY && r < 10; r++) {
-                for (let c = absoluteX; c < absoluteX + safeSpanX && c < 10; c++) {
-                  if (pageGrid && pageGrid[r] && pageGrid[r][c] === null) {
-                    pageGrid[r][c] = button;
+              for (let r = absoluteY; r < absoluteY + safeSpanY && r < pageGrid.length; r++) {
+                const row = pageGrid[r];
+                for (let c = absoluteX; c < absoluteX + safeSpanX && c < row.length; c++) {
+                  if (row[c] === null) {
+                    row[c] = button;
                   }
                 }
               }
