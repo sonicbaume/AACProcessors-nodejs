@@ -69,7 +69,11 @@ function detectTouchChatImageType(
     data[0] === 0x89 &&
     data[1] === 0x50 &&
     data[2] === 0x4e &&
-    data[3] === 0x47
+    data[3] === 0x47 &&
+    data[4] === 0x0d &&
+    data[5] === 0x0a &&
+    data[6] === 0x1a &&
+    data[7] === 0x0a
   ) {
     return { contentType: 'image/png', extension: 'png' };
   }
@@ -910,7 +914,7 @@ class TouchChatProcessor extends BaseProcessor {
           if (!imageId) continue;
           const image = getTouchChatSymbolImage(symbolImages, imageId);
           if (!image) continue;
-          pageImages.set(imageId, image);
+          pageImages.set(imageId.trim().toLowerCase(), image);
           if (!button.image) button.image = image.dataUrl;
           if (!button.resolvedImageEntry) button.resolvedImageEntry = image.id;
         }
