@@ -137,6 +137,8 @@ describe('TouchChatProcessor embedded images', () => {
       }
 
       const zip = new AdmZip();
+      zip.addFile('__MACOSX/._images.c4v', Buffer.from('not a sqlite database'));
+      zip.addFile('__MACOSX/._Images.c4s', Buffer.from('not a sqlite database'));
       zip.addLocalFile(vocabPath, '', 'images.c4v');
       zip.addLocalFile(imagesPath, '', 'Images.c4s');
       zip.writeZip(cePath);

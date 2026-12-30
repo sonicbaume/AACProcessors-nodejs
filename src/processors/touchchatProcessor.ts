@@ -110,17 +110,20 @@ function loadTouchChatSymbolImages(
     width?: number | null;
     height?: number | null;
     data?: Uint8Array | Buffer | null;
-  }>
+  }>,
+  allowedRids?: Set<string>
 ): Map<string, TouchChatSymbolImage> {
   const images = new Map<string, TouchChatSymbolImage>();
 
   for (const row of imageRows) {
     if (!row.rid || !row.data) continue;
+    const normalizedRid = row.rid.trim().toLowerCase();
+    if (allowedRids && !allowedRids.has(normalizedRid)) continue;
     const bytes = row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data);
     const detected = detectTouchChatImageType(bytes);
     if (!detected) continue;
     const dataUrl = `data:${detected.contentType};base64,${encodeBase64(bytes)}`;
-    images.set(row.rid.trim().toLowerCase(), {
+    images.set(normalizedRid, {
       id: row.rid,
       dataUrl,
       contentType: detected.contentType,
@@ -131,6 +134,17 @@ function loadTouchChatSymbolImages(
   }
 
   return images;
+}
+
+function isTouchChatZipMetadataEntry(name: string): boolean {
+  const normalized = name.replace(/\\/g, '/');
+  const basename = normalized.split('/').pop() ?? normalized;
+  return (
+    normalized === '__MACOSX' ||
+    normalized.startsWith('__MACOSX/') ||
+    normalized.includes('/__MACOSX/') ||
+    basename.startsWith('._')
+  );
 }
 
 function getTouchChatSymbolImage(
@@ -288,7 +302,8 @@ class TouchChatProcessor extends BaseProcessor {
       // Step 1: Unzip
       const zipInput = await readBinaryFromInput(filePathOrBuffer);
       const zip = await this.options.zipAdapter(zipInput);
-      const vocabEntry = zip.listFiles().find((name) => name.endsWith('.c4v'));
+      const zipFiles = zip.listFiles().filter((name) => !isTouchChatZipMetadataEntry(name));
+      const vocabEntry = zipFiles.find((name) => name.toLowerCase().endsWith('.c4v'));
       if (!vocabEntry) {
         throw new Error('No .c4v vocab DB found in TouchChat export');
       }
@@ -314,8 +329,16 @@ class TouchChatProcessor extends BaseProcessor {
       } catch (_e) {
         // Older or minimal TouchChat databases may not include symbol_links
       }
-      const imagesEntry = zip.listFiles().find((name) => name.toLowerCase().endsWith('.c4s'));
-      if (imagesEntry) {
+      const referencedRids = new Set(
+        Array.from(symbolLinkRids.values())
+          .map((rid) => rid.trim().toLowerCase())
+          .filter((rid) => rid.length > 0)
+      );
+      const imagesEntry =
+        zipFiles.find(
+          (name) => (name.replace(/\\/g, '/').split('/').pop() ?? '').toLowerCase() === 'images.c4s'
+        ) ?? zipFiles.find((name) => name.toLowerCase().endsWith('.c4s'));
+      if (imagesEntry && referencedRids.size > 0) {
         let imagesOpenResult: SqliteOpenResult | null = null;
         try {
           const imagesBuffer = await zip.readFile(imagesEntry);
@@ -324,13 +347,30 @@ class TouchChatProcessor extends BaseProcessor {
             fileAdapter: this.options.fileAdapter,
             sqliteAdapter: this.options.sqliteAdapter,
           });
-          const imageRows = await sqliteAll<{
+          const referencedList = Array.from(referencedRids);
+          const imageRows: Array<{
             rid: string;
             width?: number | null;
             height?: number | null;
             data?: Uint8Array | Buffer | null;
-          }>(imagesOpenResult.db, 'SELECT rid, width, height, data FROM symbols');
-          for (const [rid, image] of loadTouchChatSymbolImages(imageRows)) {
+          }> = [];
+          const CHUNK_SIZE = 500;
+          for (let i = 0; i < referencedList.length; i += CHUNK_SIZE) {
+            const chunk = referencedList.slice(i, i + CHUNK_SIZE);
+            const placeholders = chunk.map(() => '?').join(', ');
+            const rows = await sqliteAll<{
+              rid: string;
+              width?: number | null;
+              height?: number | null;
+              data?: Uint8Array | Buffer | null;
+            }>(
+              imagesOpenResult.db,
+              `SELECT rid, width, height, data FROM symbols WHERE lower(trim(rid)) IN (${placeholders})`,
+              ...chunk
+            );
+            imageRows.push(...rows);
+          }
+          for (const [rid, image] of loadTouchChatSymbolImages(imageRows, referencedRids)) {
             symbolImages.set(rid, image);
           }
         } catch (_e) {
