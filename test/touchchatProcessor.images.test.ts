@@ -101,7 +101,7 @@ describe('TouchChatProcessor embedded images', () => {
           ) VALUES (1, 1, 2, 0, 1, 1, 1, 'Apple', 'Apple');
           INSERT INTO button_box_instances (
             id, page_id, button_box_id, position_x, position_y, size_x, size_y
-          ) VALUES (1, 1, 1, 0, 0, 1, 1);
+          ) VALUES (1, 1, 1, 5000, 5000, 10000, 10000);
         `);
       } finally {
         vocab.close();
@@ -148,8 +148,10 @@ describe('TouchChatProcessor embedded images', () => {
 
       expect(button).toBeDefined();
       expect(button?.style?.backgroundColor).toBe('#f07800');
-      expect(page.grid).toHaveLength(2);
-      expect(page.grid[0]).toHaveLength(4);
+      expect(button?.x).toBe(2);
+      expect(button?.y).toBe(1);
+      expect(page.grid).toHaveLength(3);
+      expect(page.grid[0]).toHaveLength(6);
       expect(button?.image).toMatch(/^data:image\/png;base64,/);
       expect(button?.parameters?.image_id).toBe('{SYM_RID}');
       expect(page.images).toHaveLength(1);

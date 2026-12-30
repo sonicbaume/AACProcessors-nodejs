@@ -206,6 +206,42 @@ function mapTouchChatVisibility(
   return visible === 0 ? 'Hidden' : 'Visible';
 }
 
+const MAX_TOUCHCHAT_GRID_DIMENSION = 100;
+
+function resolveTouchChatBoxPlacement(
+  instance: {
+    position_x?: number | null;
+    position_y?: number | null;
+    size_x?: number | null;
+    size_y?: number | null;
+  },
+  layoutX: number,
+  layoutY: number
+): { boxX: number; boxY: number; boxWidth: number; boxHeight: number } {
+  const boxWidth = Math.max(1, Math.floor(Number(layoutX) || 1));
+  const boxHeight = Math.max(1, Math.floor(Number(layoutY) || 1));
+  const toCellOffset = (
+    position: number | null | undefined,
+    size: number | null | undefined,
+    span: number
+  ): number => {
+    const pos = Number(position) || 0;
+    const instanceSize = Number(size) || 0;
+    if (!Number.isFinite(pos) || pos <= 0) return 0;
+    // TouchChat normally stores placement in 0..10000 normalized units.
+    // Fall back to treating small values as direct cell offsets for older files.
+    const cells = instanceSize >= 100 ? Math.round((pos * span) / instanceSize) : Math.floor(pos);
+    if (!Number.isFinite(cells) || cells < 0) return 0;
+    return Math.min(MAX_TOUCHCHAT_GRID_DIMENSION - 1, cells);
+  };
+  return {
+    boxX: toCellOffset(instance.position_x, instance.size_x, boxWidth),
+    boxY: toCellOffset(instance.position_y, instance.size_y, boxHeight),
+    boxWidth,
+    boxHeight,
+  };
+}
+
 class TouchChatProcessor extends BaseProcessor {
   readonly capabilities = {
     wordList: 'none' as const,
@@ -429,8 +465,8 @@ class TouchChatProcessor extends BaseProcessor {
 
           if (!boxData) {
             boxData = {
-              layoutX: cell.layout_x || 10,
-              layoutY: cell.layout_y || 6,
+              layoutX: Math.max(1, Math.floor(Number(cell.layout_x) || 10)),
+              layoutY: Math.max(1, Math.floor(Number(cell.layout_y) || 6)),
               buttons: [],
             };
             buttonBoxes.set(cell.box_id, boxData);
@@ -518,26 +554,38 @@ class TouchChatProcessor extends BaseProcessor {
           const page = tree.getPage(pageId);
           const boxData = buttonBoxes.get(instance.button_box_id);
           if (!page || !boxData) return;
-          const boxX = Number(instance.position_x) || 0;
-          const boxY = Number(instance.position_y) || 0;
-          const boxWidth = boxData.layoutX;
+          const { boxX, boxY, boxWidth, boxHeight } = resolveTouchChatBoxPlacement(
+            instance,
+            boxData.layoutX,
+            boxData.layoutY
+          );
           const current = pageGridSizes.get(pageId) ?? { rows: 0, cols: 0 };
-          let rows = Math.max(current.rows, boxY + boxData.layoutY);
-          let cols = Math.max(current.cols, boxX + boxWidth);
+          let rows = Math.min(
+            MAX_TOUCHCHAT_GRID_DIMENSION,
+            Math.max(current.rows, boxY + boxHeight)
+          );
+          let cols = Math.min(
+            MAX_TOUCHCHAT_GRID_DIMENSION,
+            Math.max(current.cols, boxX + boxWidth)
+          );
           for (const { location, spanX, spanY } of boxData.buttons) {
-            const safeLocation = Number(location) || 0;
+            const safeLocation = Math.max(0, Math.floor(Number(location) || 0));
+            const safeSpanX = Math.max(1, Math.floor(Number(spanX) || 1));
+            const safeSpanY = Math.max(1, Math.floor(Number(spanY) || 1));
             const buttonX = boxX + (safeLocation % boxWidth);
             const buttonY = boxY + Math.floor(safeLocation / boxWidth);
-            rows = Math.max(rows, buttonY + (Number(spanY) || 1));
-            cols = Math.max(cols, buttonX + (Number(spanX) || 1));
+            rows = Math.min(MAX_TOUCHCHAT_GRID_DIMENSION, Math.max(rows, buttonY + safeSpanY));
+            cols = Math.min(MAX_TOUCHCHAT_GRID_DIMENSION, Math.max(cols, buttonX + safeSpanX));
           }
           pageGridSizes.set(pageId, { rows, cols });
         });
 
         pageGridSizes.forEach(({ rows, cols }, pageId) => {
           const grid: Array<Array<AACButton | null>> = [];
-          for (let r = 0; r < Math.max(1, rows); r++) {
-            grid[r] = new Array(Math.max(1, cols)).fill(null);
+          for (let r = 0; r < Math.min(MAX_TOUCHCHAT_GRID_DIMENSION, Math.max(1, rows)); r++) {
+            grid[r] = new Array(Math.min(MAX_TOUCHCHAT_GRID_DIMENSION, Math.max(1, cols))).fill(
+              null
+            );
           }
           pageGrids.set(pageId, grid);
         });
@@ -550,14 +598,16 @@ class TouchChatProcessor extends BaseProcessor {
           if (page && boxData) {
             const pageGrid = pageGrids.get(pageId);
             if (!pageGrid) return;
-            const boxX = Number(instance.position_x) || 0;
-            const boxY = Number(instance.position_y) || 0;
-            const boxWidth = boxData.layoutX; // Use layout_x from button_boxes, not size_x from instance
+            const { boxX, boxY, boxWidth } = resolveTouchChatBoxPlacement(
+              instance,
+              boxData.layoutX,
+              boxData.layoutY
+            );
 
             boxData.buttons.forEach(({ button, location, spanX, spanY }) => {
-              const safeLocation = Number(location) || 0;
-              const safeSpanX = Number(spanX) || 1;
-              const safeSpanY = Number(spanY) || 1;
+              const safeLocation = Math.max(0, Math.floor(Number(location) || 0));
+              const safeSpanX = Math.max(1, Math.floor(Number(spanX) || 1));
+              const safeSpanY = Math.max(1, Math.floor(Number(spanY) || 1));
 
               // Calculate button position within the button box
               // location is a linear index, convert to grid coordinates
