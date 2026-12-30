@@ -19,7 +19,7 @@ import { generateCloneId } from '../utilities/analytics/utils/idGenerator';
 import { detectCasing, isNumericOrEmpty } from '../core/stringCasing';
 import { TouchChatValidator } from '../validation/touchChatValidator';
 import { ValidationResult } from '../validation/validationTypes';
-import { encodeBase64, ProcessorInput, isNodeRuntime } from '../utils/io';
+import { ProcessorInput, isNodeRuntime } from '../utils/io';
 import {
   extractAllButtonsForTranslation,
   validateTranslationResults,
@@ -39,6 +39,13 @@ import {
 } from '../utils/sqlite';
 import { getZipEntriesFromAdapter } from './gridset';
 import { ZipFile } from '../utils/zip';
+import {
+  getTouchChatSymbolImage,
+  loadTouchChatEmbeddedImages,
+  TouchChatSymbolImage,
+} from './touchchat/images';
+import { MAX_TOUCHCHAT_GRID_DIMENSION, resolveTouchChatBoxPlacement } from './touchchat/grid';
+import { isTouchChatZipMetadataEntry } from './touchchat/helpers';
 
 interface TouchChatButton {
   id: number;
@@ -50,116 +57,6 @@ interface TouchChatButton {
   button_style_id: number;
   pronunciation: string | null;
   skin_tone_override: number | null;
-}
-
-interface TouchChatSymbolImage {
-  id: string;
-  dataUrl: string;
-  contentType: string;
-  extension: string;
-  width?: number;
-  height?: number;
-}
-
-function detectTouchChatImageType(
-  data: Uint8Array
-): { contentType: string; extension: string } | null {
-  if (
-    data.length >= 8 &&
-    data[0] === 0x89 &&
-    data[1] === 0x50 &&
-    data[2] === 0x4e &&
-    data[3] === 0x47 &&
-    data[4] === 0x0d &&
-    data[5] === 0x0a &&
-    data[6] === 0x1a &&
-    data[7] === 0x0a
-  ) {
-    return { contentType: 'image/png', extension: 'png' };
-  }
-  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
-    return { contentType: 'image/jpeg', extension: 'jpg' };
-  }
-  if (
-    data.length >= 6 &&
-    data[0] === 0x47 &&
-    data[1] === 0x49 &&
-    data[2] === 0x46 &&
-    data[3] === 0x38
-  ) {
-    return { contentType: 'image/gif', extension: 'gif' };
-  }
-  if (
-    data.length >= 12 &&
-    data[0] === 0x52 &&
-    data[1] === 0x49 &&
-    data[2] === 0x46 &&
-    data[3] === 0x46 &&
-    data[8] === 0x57 &&
-    data[9] === 0x45 &&
-    data[10] === 0x42 &&
-    data[11] === 0x50
-  ) {
-    return { contentType: 'image/webp', extension: 'webp' };
-  }
-  if (data.length >= 2 && data[0] === 0x42 && data[1] === 0x4d) {
-    return { contentType: 'image/bmp', extension: 'bmp' };
-  }
-  return null;
-}
-
-function loadTouchChatSymbolImages(
-  imageRows: Array<{
-    rid: string;
-    compressed?: number | null;
-    width?: number | null;
-    height?: number | null;
-    data?: Uint8Array | Buffer | null;
-  }>,
-  allowedRids?: Set<string>
-): Map<string, TouchChatSymbolImage> {
-  const images = new Map<string, TouchChatSymbolImage>();
-
-  for (const row of imageRows) {
-    if (!row.rid || !row.data) continue;
-    const normalizedRid = row.rid.trim().toLowerCase();
-    if (allowedRids && !allowedRids.has(normalizedRid)) continue;
-    // Compressed TouchChat symbol blobs (compressed != 0) are not supported yet.
-    if (row.compressed) continue;
-    const bytes = row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data);
-    const detected = detectTouchChatImageType(bytes);
-    if (!detected) continue;
-    const dataUrl = `data:${detected.contentType};base64,${encodeBase64(bytes)}`;
-    images.set(normalizedRid, {
-      id: row.rid,
-      dataUrl,
-      contentType: detected.contentType,
-      extension: detected.extension,
-      width: row.width ?? undefined,
-      height: row.height ?? undefined,
-    });
-  }
-
-  return images;
-}
-
-function isTouchChatZipMetadataEntry(name: string): boolean {
-  const normalized = name.replace(/\\/g, '/');
-  const basename = normalized.split('/').pop() ?? normalized;
-  return (
-    normalized === '__MACOSX' ||
-    normalized.startsWith('__MACOSX/') ||
-    normalized.includes('/__MACOSX/') ||
-    basename.startsWith('._')
-  );
-}
-
-function getTouchChatSymbolImage(
-  images: Map<string, TouchChatSymbolImage>,
-  rid: string | undefined
-): TouchChatSymbolImage | undefined {
-  if (!rid) return undefined;
-  return images.get(rid.trim().toLowerCase());
 }
 
 interface TouchChatPage {
@@ -225,42 +122,6 @@ function mapTouchChatVisibility(
     return undefined; // Default to visible
   }
   return visible === 0 ? 'Hidden' : 'Visible';
-}
-
-const MAX_TOUCHCHAT_GRID_DIMENSION = 100;
-
-function resolveTouchChatBoxPlacement(
-  instance: {
-    position_x?: number | null;
-    position_y?: number | null;
-    size_x?: number | null;
-    size_y?: number | null;
-  },
-  layoutX: number,
-  layoutY: number
-): { boxX: number; boxY: number; boxWidth: number; boxHeight: number } {
-  const boxWidth = Math.max(1, Math.floor(Number(layoutX) || 1));
-  const boxHeight = Math.max(1, Math.floor(Number(layoutY) || 1));
-  const toCellOffset = (
-    position: number | null | undefined,
-    size: number | null | undefined,
-    span: number
-  ): number => {
-    const pos = Number(position) || 0;
-    const instanceSize = Number(size) || 0;
-    if (!Number.isFinite(pos) || pos <= 0) return 0;
-    // TouchChat normally stores placement in 0..10000 normalized units.
-    // Fall back to treating small values as direct cell offsets for older files.
-    const cells = instanceSize >= 100 ? Math.round((pos * span) / instanceSize) : Math.floor(pos);
-    if (!Number.isFinite(cells) || cells < 0) return 0;
-    return Math.min(MAX_TOUCHCHAT_GRID_DIMENSION - 1, cells);
-  };
-  return {
-    boxX: toCellOffset(instance.position_x, instance.size_x, boxWidth),
-    boxY: toCellOffset(instance.position_y, instance.size_y, boxHeight),
-    boxWidth,
-    boxHeight,
-  };
 }
 
 class TouchChatProcessor extends BaseProcessor {
@@ -336,60 +197,14 @@ class TouchChatProcessor extends BaseProcessor {
       } catch (_e) {
         // Older or minimal TouchChat databases may not include symbol_links
       }
-      const referencedRids = new Set(
-        Array.from(symbolLinkRids.values())
-          .map((rid) => rid.trim().toLowerCase())
-          .filter((rid) => rid.length > 0)
-      );
-      const imagesEntry =
-        zipFiles.find(
-          (name) => (name.replace(/\\/g, '/').split('/').pop() ?? '').toLowerCase() === 'images.c4s'
-        ) ?? zipFiles.find((name) => name.toLowerCase().endsWith('.c4s'));
-      if (imagesEntry && referencedRids.size > 0) {
-        let imagesOpenResult: SqliteOpenResult | null = null;
-        try {
-          const imagesBuffer = await zip.readFile(imagesEntry);
-          imagesOpenResult = await openSqliteDatabase(imagesBuffer, {
-            readonly: true,
-            fileAdapter: this.options.fileAdapter,
-            sqliteAdapter: this.options.sqliteAdapter,
-          });
-          const referencedList = Array.from(referencedRids);
-          const imageRows: Array<{
-            rid: string;
-            compressed?: number | null;
-            width?: number | null;
-            height?: number | null;
-            data?: Uint8Array | Buffer | null;
-          }> = [];
-          const CHUNK_SIZE = 500;
-          for (let i = 0; i < referencedList.length; i += CHUNK_SIZE) {
-            const chunk = referencedList.slice(i, i + CHUNK_SIZE);
-            const placeholders = chunk.map(() => '?').join(', ');
-            const rows = await sqliteAll<{
-              rid: string;
-              compressed?: number | null;
-              width?: number | null;
-              height?: number | null;
-              data?: Uint8Array | Buffer | null;
-            }>(
-              imagesOpenResult.db,
-              `SELECT rid, compressed, width, height, data FROM symbols WHERE lower(trim(rid)) IN (${placeholders})`,
-              ...chunk
-            );
-            imageRows.push(...rows);
-          }
-          for (const [rid, image] of loadTouchChatSymbolImages(imageRows, referencedRids)) {
-            symbolImages.set(rid, image);
-          }
-        } catch (_e) {
-          // Ignore missing or invalid image database and continue loading structure
-        } finally {
-          if (imagesOpenResult) {
-            await closeSqliteDatabase(imagesOpenResult);
-          }
-        }
-      }
+      const embeddedImages = await loadTouchChatEmbeddedImages({
+        zip,
+        zipFiles,
+        symbolLinkRids,
+        fileAdapter: this.options.fileAdapter,
+        sqliteAdapter: this.options.sqliteAdapter,
+      });
+      embeddedImages.forEach((image, rid) => symbolImages.set(rid, image));
 
       // Step 3: Create tree and load pages
       const tree = new AACTree();

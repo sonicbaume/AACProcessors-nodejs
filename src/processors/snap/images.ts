@@ -5,16 +5,14 @@ import {
   toUint8Array,
   FileAdapter,
 } from '../../utils/io';
-import { detectImageType, readImageDimensions } from '../../utils/image';
+import {
+  buildImageAsset,
+  detectImageType,
+  ImageAsset,
+  readImageDimensions,
+} from '../../utils/image';
 
-export interface SnapImageAsset {
-  id: string;
-  dataUrl: string;
-  contentType: string;
-  extension: string;
-  width?: number;
-  height?: number;
-}
+export type SnapImageAsset = ImageAsset;
 
 export function buildSnapSvgAsset(id: string, markup: string): SnapImageAsset | null {
   const trimmed = markup.trim();
@@ -32,16 +30,7 @@ export function buildSnapSvgAsset(id: string, markup: string): SnapImageAsset | 
 }
 
 export function buildSnapImageAsset(id: string, data: Uint8Array): SnapImageAsset | null {
-  const detected = detectImageType(data);
-  if (!detected) return null;
-  const dimensions = readImageDimensions(data, detected.contentType);
-  return {
-    id,
-    dataUrl: `data:${detected.contentType};base64,${encodeBase64(data)}`,
-    contentType: detected.contentType,
-    extension: detected.extension,
-    ...dimensions,
-  };
+  return buildImageAsset(id, data);
 }
 
 export function parseSnapImageDataUrl(id: string, value: string): SnapImageAsset | null {

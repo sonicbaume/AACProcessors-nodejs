@@ -1,8 +1,17 @@
-import { decodeText } from './io';
+import { decodeText, encodeBase64 } from './io';
 
 export interface ImageTypeInfo {
   contentType: string;
   extension: string;
+}
+
+export interface ImageAsset {
+  id: string;
+  dataUrl: string;
+  contentType: string;
+  extension: string;
+  width?: number;
+  height?: number;
 }
 
 /**
@@ -152,4 +161,24 @@ export function readImageDimensions(
     }
   }
   return {};
+}
+
+export function buildImageAsset(
+  id: string,
+  data: Uint8Array,
+  dimensions?: { width?: number; height?: number }
+): ImageAsset | null {
+  const detected = detectImageType(data);
+  if (!detected) return null;
+  const parsedDimensions = readImageDimensions(data, detected.contentType);
+  const width = dimensions?.width ?? parsedDimensions.width;
+  const height = dimensions?.height ?? parsedDimensions.height;
+  return {
+    id,
+    dataUrl: `data:${detected.contentType};base64,${encodeBase64(data)}`,
+    contentType: detected.contentType,
+    extension: detected.extension,
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+  };
 }

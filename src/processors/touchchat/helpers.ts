@@ -1,5 +1,16 @@
 import { AACTree } from '../../core/treeStructure';
 
+export function isTouchChatZipMetadataEntry(name: string): boolean {
+  const normalized = name.replace(/\\/g, '/');
+  const basename = normalized.split('/').pop() ?? normalized;
+  return (
+    normalized === '__MACOSX' ||
+    normalized.startsWith('__MACOSX/') ||
+    normalized.includes('/__MACOSX/') ||
+    basename.startsWith('._')
+  );
+}
+
 // Minimal TouchChat helpers to align with processors/<engine>/helpers pattern
 // NOTE: TouchChat buttons populate resolvedImageEntry with the embedded image RID
 // from Images.c4s when available.
