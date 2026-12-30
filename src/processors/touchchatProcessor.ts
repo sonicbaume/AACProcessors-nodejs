@@ -922,7 +922,6 @@ class TouchChatProcessor extends BaseProcessor {
             height: image.height,
             path: `${image.id}.${image.extension}`,
             data: image.dataUrl,
-            url: image.dataUrl,
           }));
         }
       }

@@ -163,8 +163,8 @@ describe('TouchChatProcessor embedded images', () => {
         width: 10,
         height: 10,
         data: button?.image,
-        url: button?.image,
       });
+      expect(page.images?.[0].url).toBeUndefined();
 
       const roundTripPath = path.join(tempDir, 'roundtrip.ce');
       await processor.saveFromTree(tree, roundTripPath);
