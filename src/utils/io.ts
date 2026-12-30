@@ -128,6 +128,25 @@ export function decodeText(input: Uint8Array): string {
   return decoder.decode(input);
 }
 
+/**
+ * Coerce an unknown binary-ish value (Buffer, Uint8Array, ArrayBuffer, ArrayBufferView,
+ * or string) into a Uint8Array. Returns null for unsupported values.
+ */
+export function coerceToUint8Array(value: unknown): Uint8Array | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Uint8Array) return value;
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) return new Uint8Array(value);
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  if (typeof value === 'string') {
+    const encoded = encodeText(value);
+    return encoded instanceof Uint8Array ? encoded : new Uint8Array(encoded);
+  }
+  return null;
+}
+
 export function encodeBase64(input: Uint8Array): string {
   if (typeof Buffer !== 'undefined' && Buffer.isBuffer(input)) {
     return input.toString('base64');

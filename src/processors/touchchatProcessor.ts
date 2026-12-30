@@ -39,6 +39,13 @@ import {
 } from '../utils/sqlite';
 import { getZipEntriesFromAdapter } from './gridset';
 import { ZipFile } from '../utils/zip';
+import {
+  getTouchChatSymbolImage,
+  loadTouchChatEmbeddedImages,
+  TouchChatSymbolImage,
+} from './touchchat/images';
+import { MAX_TOUCHCHAT_GRID_DIMENSION, resolveTouchChatBoxPlacement } from './touchchat/grid';
+import { isTouchChatZipMetadataEntry } from './touchchat/helpers';
 
 interface TouchChatButton {
   id: number;
@@ -95,8 +102,12 @@ function intToHex(colorInt: number | null | undefined): string | undefined {
   if (colorInt === null || typeof colorInt === 'undefined') {
     return undefined;
   }
-  // Assuming the color is in ARGB format, we mask out the alpha channel
-  return `#${(colorInt & 0x00ffffff).toString(16).padStart(6, '0')}`;
+  // TouchChat stores colors as Windows COLORREF values (0x00BBGGRR).
+  const value = colorInt & 0x00ffffff;
+  const r = value & 0xff;
+  const g = (value >>> 8) & 0xff;
+  const b = (value >>> 16) & 0xff;
+  return `#${[r, g, b].map((component) => component.toString(16).padStart(2, '0')).join('')}`;
 }
 
 /**
@@ -159,7 +170,8 @@ class TouchChatProcessor extends BaseProcessor {
       // Step 1: Unzip
       const zipInput = await readBinaryFromInput(filePathOrBuffer);
       const zip = await this.options.zipAdapter(zipInput);
-      const vocabEntry = zip.listFiles().find((name) => name.endsWith('.c4v'));
+      const zipFiles = zip.listFiles().filter((name) => !isTouchChatZipMetadataEntry(name));
+      const vocabEntry = zipFiles.find((name) => name.toLowerCase().endsWith('.c4v'));
       if (!vocabEntry) {
         throw new Error('No .c4v vocab DB found in TouchChat export');
       }
@@ -170,6 +182,29 @@ class TouchChatProcessor extends BaseProcessor {
         sqliteAdapter: this.options.sqliteAdapter,
       });
       const db = openResult.db;
+
+      // Load embedded symbol images from Images.c4s if present
+      const symbolImages = new Map<string, TouchChatSymbolImage>();
+      const symbolLinkRids = new Map<number, string>();
+      try {
+        const symbolLinkRows = await sqliteAll<{ id: number; rid: string }>(
+          db,
+          'SELECT id, rid FROM symbol_links'
+        );
+        for (const link of symbolLinkRows) {
+          symbolLinkRids.set(link.id, link.rid);
+        }
+      } catch (_e) {
+        // Older or minimal TouchChat databases may not include symbol_links
+      }
+      const embeddedImages = await loadTouchChatEmbeddedImages({
+        zip,
+        zipFiles,
+        symbolLinkRids,
+        fileAdapter: this.options.fileAdapter,
+        sqliteAdapter: this.options.sqliteAdapter,
+      });
+      embeddedImages.forEach((image, rid) => symbolImages.set(rid, image));
 
       // Step 3: Create tree and load pages
       const tree = new AACTree();
@@ -294,14 +329,19 @@ class TouchChatProcessor extends BaseProcessor {
 
           if (!boxData) {
             boxData = {
-              layoutX: cell.layout_x || 10,
-              layoutY: cell.layout_y || 6,
+              layoutX: Math.max(1, Math.floor(Number(cell.layout_x) || 10)),
+              layoutY: Math.max(1, Math.floor(Number(cell.layout_y) || 6)),
               buttons: [],
             };
             buttonBoxes.set(cell.box_id, boxData);
           }
 
           const style = buttonStyles.get(cell.button_style_id);
+          const symbolRid =
+            cell.symbol_link_id != null
+              ? symbolLinkRids.get(Number(cell.symbol_link_id))
+              : undefined;
+          const symbolImage = getTouchChatSymbolImage(symbolImages, symbolRid);
           // Create semantic action for TouchChat button
           const semanticAction: AACSemanticAction = {
             category: AACSemanticCategory.COMMUNICATION,
@@ -324,6 +364,9 @@ class TouchChatProcessor extends BaseProcessor {
             id: String(cell.id),
             label: cell.label || '',
             message: cell.message || '',
+            image: symbolImage?.dataUrl,
+            resolvedImageEntry: symbolImage?.id,
+            parameters: symbolImage ? { image_id: symbolImage.id } : undefined,
             semanticAction: semanticAction,
             semantic_id:
               ((cell.symbol_link_id || cell.symbolLinkId) as string | undefined) || undefined, // Extract semantic_id from symbol_link_id
@@ -366,8 +409,50 @@ class TouchChatProcessor extends BaseProcessor {
           size_y: number;
         }>(db, 'SELECT * FROM button_box_instances');
 
-        // Create a map to track page grid layouts
+        // Create maps for page grid sizes and layouts
+        const pageGridSizes = new Map<string, { rows: number; cols: number }>();
         const pageGrids = new Map<string, Array<Array<AACButton | null>>>();
+
+        boxInstances.forEach((instance) => {
+          const pageId = numericToRid.get(instance.page_id) || String(instance.page_id);
+          const page = tree.getPage(pageId);
+          const boxData = buttonBoxes.get(instance.button_box_id);
+          if (!page || !boxData) return;
+          const { boxX, boxY, boxWidth, boxHeight } = resolveTouchChatBoxPlacement(
+            instance,
+            boxData.layoutX,
+            boxData.layoutY
+          );
+          const current = pageGridSizes.get(pageId) ?? { rows: 0, cols: 0 };
+          let rows = Math.min(
+            MAX_TOUCHCHAT_GRID_DIMENSION,
+            Math.max(current.rows, boxY + boxHeight)
+          );
+          let cols = Math.min(
+            MAX_TOUCHCHAT_GRID_DIMENSION,
+            Math.max(current.cols, boxX + boxWidth)
+          );
+          for (const { location, spanX, spanY } of boxData.buttons) {
+            const safeLocation = Math.max(0, Math.floor(Number(location) || 0));
+            const safeSpanX = Math.max(1, Math.floor(Number(spanX) || 1));
+            const safeSpanY = Math.max(1, Math.floor(Number(spanY) || 1));
+            const buttonX = boxX + (safeLocation % boxWidth);
+            const buttonY = boxY + Math.floor(safeLocation / boxWidth);
+            rows = Math.min(MAX_TOUCHCHAT_GRID_DIMENSION, Math.max(rows, buttonY + safeSpanY));
+            cols = Math.min(MAX_TOUCHCHAT_GRID_DIMENSION, Math.max(cols, buttonX + safeSpanX));
+          }
+          pageGridSizes.set(pageId, { rows, cols });
+        });
+
+        pageGridSizes.forEach(({ rows, cols }, pageId) => {
+          const grid: Array<Array<AACButton | null>> = [];
+          for (let r = 0; r < Math.min(MAX_TOUCHCHAT_GRID_DIMENSION, Math.max(1, rows)); r++) {
+            grid[r] = new Array(Math.min(MAX_TOUCHCHAT_GRID_DIMENSION, Math.max(1, cols))).fill(
+              null
+            );
+          }
+          pageGrids.set(pageId, grid);
+        });
 
         boxInstances.forEach((instance) => {
           // Use mapped string ID if available, otherwise use numeric ID as string
@@ -375,27 +460,18 @@ class TouchChatProcessor extends BaseProcessor {
           const page = tree.getPage(pageId);
           const boxData = buttonBoxes.get(instance.button_box_id);
           if (page && boxData) {
-            // Initialize page grid if not exists (assume max 10x10 grid)
-            if (!pageGrids.has(pageId)) {
-              const grid: Array<Array<AACButton | null>> = [];
-              for (let r = 0; r < 10; r++) {
-                grid[r] = new Array(10).fill(null);
-              }
-              pageGrids.set(pageId, grid);
-            }
-
             const pageGrid = pageGrids.get(pageId);
             if (!pageGrid) return;
-            const boxX = Number(instance.position_x) || 0;
-            const boxY = Number(instance.position_y) || 0;
-            const boxWidth = boxData.layoutX; // Use layout_x from button_boxes, not size_x from instance
-            // boxHeight not currently used but kept for future span calculations
-            // const boxHeight = boxData.layoutY;
+            const { boxX, boxY, boxWidth } = resolveTouchChatBoxPlacement(
+              instance,
+              boxData.layoutX,
+              boxData.layoutY
+            );
 
             boxData.buttons.forEach(({ button, location, spanX, spanY }) => {
-              const safeLocation = Number(location) || 0;
-              const safeSpanX = Number(spanX) || 1;
-              const safeSpanY = Number(spanY) || 1;
+              const safeLocation = Math.max(0, Math.floor(Number(location) || 0));
+              const safeSpanX = Math.max(1, Math.floor(Number(spanX) || 1));
+              const safeSpanY = Math.max(1, Math.floor(Number(spanY) || 1));
 
               // Calculate button position within the button box
               // location is a linear index, convert to grid coordinates
@@ -414,10 +490,11 @@ class TouchChatProcessor extends BaseProcessor {
               page._loadButton(button);
 
               // Place button in grid (handle span)
-              for (let r = absoluteY; r < absoluteY + safeSpanY && r < 10; r++) {
-                for (let c = absoluteX; c < absoluteX + safeSpanX && c < 10; c++) {
-                  if (pageGrid && pageGrid[r] && pageGrid[r][c] === null) {
-                    pageGrid[r][c] = button;
+              for (let r = absoluteY; r < absoluteY + safeSpanY && r < pageGrid.length; r++) {
+                const row = pageGrid[r];
+                for (let c = absoluteX; c < absoluteX + safeSpanX && c < row.length; c++) {
+                  if (row[c] === null) {
+                    row[c] = button;
                   }
                 }
               }
@@ -479,6 +556,11 @@ class TouchChatProcessor extends BaseProcessor {
         );
         pageButtons.forEach((btnRow) => {
           const style = buttonStyles.get(btnRow.button_style_id);
+          const symbolRid =
+            btnRow.symbol_link_id != null
+              ? symbolLinkRids.get(Number(btnRow.symbol_link_id))
+              : undefined;
+          const symbolImage = getTouchChatSymbolImage(symbolImages, symbolRid);
           // Create semantic action for TouchChat button
           const semanticAction: AACSemanticAction = {
             category: AACSemanticCategory.COMMUNICATION,
@@ -500,6 +582,9 @@ class TouchChatProcessor extends BaseProcessor {
             id: String(btnRow.id),
             label: btnRow.label || '',
             message: btnRow.message || '',
+            image: symbolImage?.dataUrl,
+            resolvedImageEntry: symbolImage?.id,
+            parameters: symbolImage ? { image_id: symbolImage.id } : undefined,
             semanticAction: semanticAction,
             visibility: mapTouchChatVisibility(btnRow.visible),
             // Note: TouchChat does not use scan blocks in the file
@@ -633,6 +718,30 @@ class TouchChatProcessor extends BaseProcessor {
         if (rootPageId) {
           tree.rootId = rootPageId;
           tree.metadata.defaultHomePageId = rootPageId;
+        }
+      }
+
+      // Attach referenced symbol images to each page in the OBF-compatible shape.
+      for (const page of Object.values(tree.pages)) {
+        const pageImages = new Map<string, TouchChatSymbolImage>();
+        for (const button of page.buttons) {
+          const imageId = button.parameters?.image_id as string | undefined;
+          if (!imageId) continue;
+          const image = getTouchChatSymbolImage(symbolImages, imageId);
+          if (!image) continue;
+          pageImages.set(imageId.trim().toLowerCase(), image);
+          if (!button.image) button.image = image.dataUrl;
+          if (!button.resolvedImageEntry) button.resolvedImageEntry = image.id;
+        }
+        if (pageImages.size > 0) {
+          page.images = Array.from(pageImages.values()).map((image) => ({
+            id: image.id,
+            content_type: image.contentType,
+            width: image.width,
+            height: image.height,
+            path: `${image.id}.${image.extension}`,
+            data: image.dataUrl,
+          }));
         }
       }
 
@@ -991,11 +1100,15 @@ class TouchChatProcessor extends BaseProcessor {
       await sqliteRun(db, 'INSERT INTO button_styles (id) VALUES (1)');
       await sqliteRun(db, 'INSERT INTO page_styles (id) VALUES (1)');
 
-      // Helper function to convert hex color to integer
+      // Helper function to convert CSS RGB hex color to TouchChat's COLORREF (0x00BBGGRR)
       const hexToInt = (hexColor?: string): number | null => {
         if (!hexColor) return null;
         const hex = hexColor.replace('#', '');
-        return parseInt(hex, 16);
+        const rgb = parseInt(hex.slice(-6), 16) & 0x00ffffff;
+        const r = (rgb >>> 16) & 0xff;
+        const g = (rgb >>> 8) & 0xff;
+        const b = rgb & 0xff;
+        return r | (g << 8) | (b << 16);
       };
 
       // Insert pages and buttons using the proper schema

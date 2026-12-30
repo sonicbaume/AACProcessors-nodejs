@@ -14,6 +14,7 @@ describe('TouchChat helpers', () => {
 
     const empty = TouchChat.getPageTokenImageMap(tree, 'missing');
     expect(empty.size).toBe(0);
+    expect(TouchChat.getAllowedImageEntries(tree).has('img.png')).toBe(true);
   });
 
   it('returns empty image sets/placeholders', async () => {

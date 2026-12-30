@@ -1,8 +1,19 @@
 import { AACTree } from '../../core/treeStructure';
 
-// Minimal TouchChat helpers (stubs) to align with processors/<engine>/helpers pattern
-// NOTE: TouchChat buttons currently do not populate resolvedImageEntry; these helpers
-// therefore return empty collections until image resolution is implemented.
+export function isTouchChatZipMetadataEntry(name: string): boolean {
+  const normalized = name.replace(/\\/g, '/');
+  const basename = normalized.split('/').pop() ?? normalized;
+  return (
+    normalized === '__MACOSX' ||
+    normalized.startsWith('__MACOSX/') ||
+    normalized.includes('/__MACOSX/') ||
+    basename.startsWith('._')
+  );
+}
+
+// Minimal TouchChat helpers to align with processors/<engine>/helpers pattern
+// NOTE: TouchChat buttons populate resolvedImageEntry with the embedded image RID
+// from Images.c4s when available.
 
 /**
  * Build a map of button IDs to resolved image entry strings for a page.
@@ -19,16 +30,22 @@ export function getPageTokenImageMap(tree: AACTree, pageId: string): Map<string,
 }
 
 /**
- * Collect all referenced image entries across the tree.
- * Currently empty until TouchChat image resolution is implemented.
+ * Collect all referenced image entries/identifiers across the tree.
  */
-export function getAllowedImageEntries(_tree: AACTree): Set<string> {
-  return new Set<string>();
+export function getAllowedImageEntries(tree: AACTree): Set<string> {
+  const out = new Set<string>();
+  for (const page of Object.values(tree.pages)) {
+    for (const button of page.buttons) {
+      if (button.resolvedImageEntry) out.add(String(button.resolvedImageEntry));
+    }
+  }
+  return out;
 }
 
 /**
  * Read a binary asset from a .ce file.
- * Not implemented yet; provided for API symmetry with other processors.
+ * Embedded symbols are exposed via button.image and page.images; this helper remains
+ * a placeholder for API symmetry with other processors.
  */
 export function openImage(_ceFile: string | Buffer, _entryPath: string): Buffer | null {
   return null;
