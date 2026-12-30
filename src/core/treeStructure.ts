@@ -209,7 +209,7 @@ export class AACButton {
   contentType?: 'Normal' | 'AutoContent' | 'Workspace' | 'LiveCell' | 'Inflector' | 'Prediction';
   contentSubType?: string;
   image?: string;
-  resolvedImageEntry?: string; // normalized zip path to resolved image, if present
+  resolvedImageEntry?: string; // normalized zip path or processor-specific image identifier, if present
   symbolLibrary?: string;
   symbolPath?: string;
   x?: number;
