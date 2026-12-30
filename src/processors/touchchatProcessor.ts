@@ -107,6 +107,7 @@ function detectTouchChatImageType(
 function loadTouchChatSymbolImages(
   imageRows: Array<{
     rid: string;
+    compressed?: number | null;
     width?: number | null;
     height?: number | null;
     data?: Uint8Array | Buffer | null;
@@ -119,6 +120,8 @@ function loadTouchChatSymbolImages(
     if (!row.rid || !row.data) continue;
     const normalizedRid = row.rid.trim().toLowerCase();
     if (allowedRids && !allowedRids.has(normalizedRid)) continue;
+    // Compressed TouchChat symbol blobs (compressed != 0) are not supported yet.
+    if (row.compressed) continue;
     const bytes = row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data);
     const detected = detectTouchChatImageType(bytes);
     if (!detected) continue;
@@ -350,6 +353,7 @@ class TouchChatProcessor extends BaseProcessor {
           const referencedList = Array.from(referencedRids);
           const imageRows: Array<{
             rid: string;
+            compressed?: number | null;
             width?: number | null;
             height?: number | null;
             data?: Uint8Array | Buffer | null;
@@ -360,12 +364,13 @@ class TouchChatProcessor extends BaseProcessor {
             const placeholders = chunk.map(() => '?').join(', ');
             const rows = await sqliteAll<{
               rid: string;
+              compressed?: number | null;
               width?: number | null;
               height?: number | null;
               data?: Uint8Array | Buffer | null;
             }>(
               imagesOpenResult.db,
-              `SELECT rid, width, height, data FROM symbols WHERE lower(trim(rid)) IN (${placeholders})`,
+              `SELECT rid, compressed, width, height, data FROM symbols WHERE lower(trim(rid)) IN (${placeholders})`,
               ...chunk
             );
             imageRows.push(...rows);
