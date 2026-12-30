@@ -17,7 +17,20 @@ import {
 import { generateCloneId } from '../utilities/analytics/utils/idGenerator';
 import { SnapValidator } from '../validation/snapValidator';
 import { ValidationResult } from '../validation/validationTypes';
-import { ProcessorInput, getNodeRequire, isNodeRuntime, toUint8Array } from '../utils/io';
+import {
+  coerceToUint8Array,
+  ProcessorInput,
+  getNodeRequire,
+  isNodeRuntime,
+  toUint8Array,
+} from '../utils/io';
+import {
+  buildSnapImageAsset,
+  coerceSnapImageAsset,
+  parseSnapImageDataUrl,
+  SnapImageAsset,
+} from './snap/images';
+import { parseSnapSpan, resolveSnapGridDimensions } from './snap/grid';
 import {
   closeSqliteDatabase,
   openSqliteDatabase,
@@ -29,27 +42,6 @@ import {
   SqliteStatementAdapter,
   withSqliteTransaction,
 } from '../utils/sqlite';
-
-/**
- * Convert a Buffer or Uint8Array to base64 string (browser and Node compatible)
- * Node.js Buffers support toString('base64'), but Uint8Arrays in browser do not.
- * This function works in both environments.
- */
-function arrayBufferToBase64(data: Buffer | Uint8Array): string {
-  // Node.js environment - Buffer has built-in base64 encoding
-  if (typeof Buffer !== 'undefined' && data instanceof Buffer) {
-    return data.toString('base64');
-  }
-
-  // Browser environment - use btoa with binary string conversion
-  const bytes = new Uint8Array(data);
-  let binary = '';
-  const len = bytes.byteLength;
-  for (let i = 0; i < len; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
 
 interface SnapButton {
   Id: number;
@@ -101,6 +93,7 @@ class SnapProcessor extends BaseProcessor {
   private symbolResolver: unknown | null = null;
   private loadAudio: boolean = false;
   private pageLayoutPreference: 'largest' | 'smallest' | 'scanning' | number = 'scanning'; // Default to scanning for metrics
+  private imageAssetCache = new Map<string, SnapImageAsset | null>();
 
   constructor(
     symbolResolver: unknown | null = null,
@@ -114,6 +107,56 @@ class SnapProcessor extends BaseProcessor {
     this.loadAudio = options?.loadAudio !== undefined ? options.loadAudio : true;
     this.pageLayoutPreference =
       options?.pageLayoutPreference !== undefined ? options.pageLayoutPreference : 'scanning'; // Default to scanning
+  }
+
+  private async invokeSymbolResolver(symbolRef: string, label?: string): Promise<unknown> {
+    const resolver = this.symbolResolver as any;
+    if (!resolver) return null;
+
+    const call = async (fn: (...args: any[]) => unknown, thisArg: unknown): Promise<unknown> => {
+      try {
+        return await fn.call(thisArg, symbolRef, { label, symbolRef });
+      } catch (error) {
+        console.warn(`[SnapProcessor] Symbol resolver failed for ${symbolRef}:`, error);
+        return null;
+      }
+    };
+
+    if (typeof resolver === 'function') {
+      return await call(resolver as (...args: unknown[]) => unknown, undefined);
+    }
+
+    for (const methodName of ['resolveSymbol', 'resolve', 'getImage']) {
+      const candidate: unknown = resolver[methodName];
+      if (typeof candidate === 'function') {
+        return await call(candidate as (...args: unknown[]) => unknown, resolver);
+      }
+    }
+    return null;
+  }
+
+  private async resolveReferencedImage(
+    symbolRef: string,
+    label?: string
+  ): Promise<SnapImageAsset | null> {
+    const cacheKey = `ref:${symbolRef}`;
+    if (this.imageAssetCache.has(cacheKey)) {
+      return this.imageAssetCache.get(cacheKey) ?? null;
+    }
+
+    const resolverRef = symbolRef.startsWith('SYM:') ? symbolRef.slice(4) : symbolRef;
+    let resolved = await coerceSnapImageAsset(
+      symbolRef,
+      await this.invokeSymbolResolver(resolverRef, label),
+      this.options.fileAdapter
+    );
+
+    if (!resolved && /^data:image\//i.test(symbolRef)) {
+      resolved = parseSnapImageDataUrl(symbolRef, symbolRef);
+    }
+
+    this.imageAssetCache.set(cacheKey, resolved);
+    return resolved;
   }
 
   async extractTexts(filePathOrBuffer: ProcessorInput): Promise<string[]> {
@@ -139,6 +182,7 @@ class SnapProcessor extends BaseProcessor {
     const { basename } = this.options.fileAdapter;
     const tree = new AACTree();
     let dbResult: SqliteOpenResult | null = null;
+    this.imageAssetCache.clear();
 
     try {
       // Handle .sub.zip files (Snap pageset backups containing .sps files)
@@ -189,6 +233,66 @@ class SnapProcessor extends BaseProcessor {
         }
       };
 
+      const pageSetImageCache = new Map<number, SnapImageAsset | null>();
+      const pageSetIdentifierCache = new Map<string, SnapImageAsset | null>();
+      const pageSetIdentifierById = new Map<number, string>();
+      const imageAssetsByIdentifier = new Map<string, SnapImageAsset>();
+      const pageImageAssets = new Map<string, Map<string, SnapImageAsset>>();
+
+      const parsePageSetDataRow = (row: {
+        Id: number;
+        Identifier: string | null;
+        Data: unknown;
+      }): SnapImageAsset | null => {
+        const identifier = String(row.Identifier || `page_set_data_${row.Id}`);
+        pageSetIdentifierById.set(Number(row.Id), identifier);
+        const bytes = coerceToUint8Array(row.Data);
+        if (!bytes || bytes.length === 0) return null;
+        return buildSnapImageAsset(identifier, bytes);
+      };
+
+      const loadEmbeddedImageById = async (imageId: number): Promise<SnapImageAsset | null> => {
+        if (pageSetImageCache.has(imageId)) return pageSetImageCache.get(imageId) ?? null;
+        try {
+          const row = await sqliteGet<{
+            Id: number;
+            Identifier: string;
+            Data: unknown;
+          }>(db, 'SELECT Id, Identifier, Data FROM PageSetData WHERE Id = ?', imageId);
+          const asset = row ? parsePageSetDataRow(row) : null;
+          pageSetImageCache.set(imageId, asset);
+          if (asset) imageAssetsByIdentifier.set(asset.id, asset);
+          return asset;
+        } catch (error) {
+          console.warn(`[SnapProcessor] Failed to load PageSetData image ${imageId}:`, error);
+          pageSetImageCache.set(imageId, null);
+          return null;
+        }
+      };
+
+      const loadEmbeddedImageByIdentifier = async (
+        identifier: string
+      ): Promise<SnapImageAsset | null> => {
+        if (pageSetIdentifierCache.has(identifier)) {
+          return pageSetIdentifierCache.get(identifier) ?? null;
+        }
+        try {
+          const row = await sqliteGet<{
+            Id: number;
+            Identifier: string;
+            Data: unknown;
+          }>(db, 'SELECT Id, Identifier, Data FROM PageSetData WHERE Identifier = ?', identifier);
+          const asset = row ? parsePageSetDataRow(row) : null;
+          pageSetIdentifierCache.set(identifier, asset);
+          if (asset) imageAssetsByIdentifier.set(asset.id, asset);
+          return asset;
+        } catch (error) {
+          console.warn(`[SnapProcessor] Failed to load PageSetData image ${identifier}:`, error);
+          pageSetIdentifierCache.set(identifier, null);
+          return null;
+        }
+      };
+
       // Load pages first, using UniqueId as canonical id
       const pages = await sqliteAll(db, 'SELECT * FROM Page');
 
@@ -197,6 +301,7 @@ class SnapProcessor extends BaseProcessor {
       let defaultHomePageId: string | undefined;
       let dashboardPageId: string | undefined;
       let toolbarId: string | undefined;
+      let pageSetGridDimension: string | null = null;
       try {
         const properties = await sqliteGet(db, 'SELECT * FROM PageSetProperties');
         if (properties) {
@@ -204,6 +309,8 @@ class SnapProcessor extends BaseProcessor {
           defaultHomePageId = properties.DefaultHomePageUniqueId;
           dashboardPageId = properties.DashboardUniqueId;
           toolbarId = properties.ToolBarUniqueId;
+          pageSetGridDimension =
+            properties.GridDimension || properties.SerializedPreferredGridDimensions || null;
 
           const hasGlobalToolbar =
             toolbarId && toolbarId !== '00000000-0000-0000-0000-000000000000';
@@ -348,6 +455,7 @@ class SnapProcessor extends BaseProcessor {
 
         // Select PageLayout for this page based on preference
         let selectedPageLayoutId: number | null = null;
+        let selectedLayoutInfo: { cols: number; rows: number } | null = null;
         try {
           const pageLayouts = await sqliteAll<{ Id: number; PageLayoutSetting: string }>(
             db,
@@ -406,6 +514,13 @@ class SnapProcessor extends BaseProcessor {
                 selectedPageLayoutId = layoutsWithInfo[0].id;
               }
             }
+
+            if (selectedPageLayoutId !== null) {
+              const selectedLayout = layoutsWithInfo.find((l) => l.id === selectedPageLayoutId);
+              if (selectedLayout && selectedLayout.cols > 0 && selectedLayout.rows > 0) {
+                selectedLayoutInfo = { cols: selectedLayout.cols, rows: selectedLayout.rows };
+              }
+            }
           }
         } catch (e) {
           // Error selecting PageLayout, will load all buttons
@@ -461,6 +576,7 @@ class SnapProcessor extends BaseProcessor {
             placementColumns.has('GridPosition') ? 'ep.GridPosition' : 'NULL AS GridPosition',
             placementColumns.has('PageLayoutId') ? 'ep.PageLayoutId' : 'NULL AS PageLayoutId',
             placementColumns.has('Visible') ? 'ep.Visible' : 'NULL AS Visible',
+            placementColumns.has('GridSpan') ? 'ep.GridSpan' : 'NULL AS GridSpan',
             'er.PageId as ButtonPageId'
           );
 
@@ -514,17 +630,49 @@ class SnapProcessor extends BaseProcessor {
           continue;
         }
 
-        // Initialize page grid if not exists (assume max 10x10 grid)
+        // Resolve the page grid size from the selected PageLayout, then
+        // Page.GridDimension/PageSetProperties.GridDimension, then placements.
+        const { cols: gridCols, rows: gridRows } = resolveSnapGridDimensions({
+          selectedLayout: selectedLayoutInfo,
+          pageGridDimension: pageRow.GridDimension,
+          pageSetGridDimension,
+          placements: buttons,
+        });
+
         if (!pageGrids.has(uniqueId)) {
           const grid: Array<Array<AACButton | null>> = [];
-          for (let r = 0; r < 10; r++) {
-            grid[r] = new Array(10).fill(null);
+          for (let r = 0; r < gridRows; r++) {
+            grid[r] = new Array(gridCols).fill(null);
           }
           pageGrids.set(uniqueId, grid);
         }
 
         const pageGrid = pageGrids.get(uniqueId);
         if (!pageGrid) continue;
+
+        const pageAssets = new Map<string, SnapImageAsset>();
+        pageImageAssets.set(uniqueId, pageAssets);
+
+        const pageSetImageId = Number(pageRow.PageSetImageId || 0);
+        if (pageSetImageId > 0) {
+          const asset = await loadEmbeddedImageById(pageSetImageId);
+          if (asset) pageAssets.set(asset.id, asset);
+        }
+        const pageLibrarySymbolId = Number(pageRow.LibrarySymbolId || 0);
+        if (pageLibrarySymbolId > 0) {
+          const symbolRef = `SYM:${pageLibrarySymbolId}`;
+          let asset = await loadEmbeddedImageByIdentifier(symbolRef);
+          if (!asset) {
+            asset = await this.resolveReferencedImage(
+              symbolRef,
+              String(pageRow.Title || pageRow.Name || '')
+            );
+          }
+          if (asset) {
+            pageAssets.set(asset.id, asset);
+            imageAssetsByIdentifier.set(asset.id, asset);
+          }
+        }
 
         for (const btnRow of buttons) {
           // Determine navigation target UniqueId, if possible
@@ -596,59 +744,43 @@ class SnapProcessor extends BaseProcessor {
             }
           }
 
-          // Load symbol image if available
-          // Note: PageSetImageId references embedded images in PageSetData table
-          // LibrarySymbolId references external symbol libraries (SymbolStix, etc.)
+          // Load symbol image if available.
+          // PageSetImageId references embedded blobs in PageSetData; LibrarySymbolId
+          // references external symbol libraries and is resolved best-effort.
           let buttonImage: string | undefined;
-          const buttonParameters: { image_id?: string } = {};
+          let buttonImageId: string | undefined;
+          const buttonParameters: { image_id?: string; imageData?: Uint8Array } = {};
           if (btnRow.PageSetImageId && btnRow.PageSetImageId > 0) {
-            try {
-              const imageData = await sqliteGet<{
-                Id: number;
-                Identifier: string;
-                Data: Buffer;
-              }>(
-                db,
-                `
-                  SELECT Id, Identifier, Data FROM PageSetData WHERE Id = ?
-                `,
-                btnRow.PageSetImageId
-              );
+            const imageAsset = await loadEmbeddedImageById(Number(btnRow.PageSetImageId));
+            const identifier = pageSetIdentifierById.get(Number(btnRow.PageSetImageId));
+            if (imageAsset) {
+              buttonImage = imageAsset.dataUrl;
+              buttonImageId = imageAsset.id;
+              buttonParameters.image_id = imageAsset.id;
+            } else if (identifier) {
+              // Non-renderable embedded asset (e.g. Snap vector graphic): keep the
+              // identifier for round-tripping/helpers but do not emit a broken URL.
+              buttonParameters.image_id = identifier;
+            }
+          }
 
-              if (imageData && imageData.Data && imageData.Data.length > 0) {
-                // Snap files can store different types of image data:
-                // 1. PNG/JPEG binaries (actual images) - extract and display
-                // 2. Vector graphics (custom format d7 cd c6 9a) - skip (requires renderer)
-                const data = imageData.Data;
-
-                // Check for PNG: 89 50 4E 47
-                const isPng =
-                  data.length > 4 &&
-                  data[0] === 0x89 &&
-                  data[1] === 0x50 &&
-                  data[2] === 0x4e &&
-                  data[3] === 0x47;
-                // Check for JPEG: FF D8 FF
-                const isJpeg =
-                  data.length > 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
-
-                if (isPng || isJpeg) {
-                  // Actual PNG/JPEG image - can be displayed
-                  const mimeType = isPng ? 'image/png' : 'image/jpeg';
-                  const base64 = arrayBufferToBase64(data);
-                  buttonImage = `data:${mimeType};base64,${base64}`;
-                  buttonParameters.image_id = imageData.Identifier;
-                } else {
-                  // Vector graphics or other format - skip rendering
-                  // Store identifier but don't create image URL
-                  buttonParameters.image_id = imageData.Identifier;
-                }
-              }
-            } catch (e) {
-              console.warn(
-                `[SnapProcessor] Failed to load image for button ${btnRow.Id} (PageSetImageId: ${btnRow.PageSetImageId}):`,
-                e
-              );
+          if (!buttonImage && btnRow.LibrarySymbolId && btnRow.LibrarySymbolId > 0) {
+            const symbolRef = `SYM:${btnRow.LibrarySymbolId}`;
+            let imageAsset = await loadEmbeddedImageByIdentifier(symbolRef);
+            if (!imageAsset) {
+              const label =
+                btnRow.Label !== undefined && btnRow.Label !== null
+                  ? String(btnRow.Label)
+                  : undefined;
+              imageAsset = await this.resolveReferencedImage(symbolRef, label);
+            }
+            if (imageAsset) {
+              buttonImage = imageAsset.dataUrl;
+              buttonImageId = imageAsset.id;
+              buttonParameters.image_id = imageAsset.id;
+              imageAssetsByIdentifier.set(imageAsset.id, imageAsset);
+            } else {
+              buttonParameters.image_id = symbolRef;
             }
           }
 
@@ -725,7 +857,7 @@ class SnapProcessor extends BaseProcessor {
               ? `snap_symbol_${btnRow.LibrarySymbolId}`
               : undefined,
             image: buttonImage,
-            resolvedImageEntry: buttonImage,
+            resolvedImageEntry: buttonImageId || buttonImage,
             parameters: {
               ...(Object.keys(buttonParameters).length > 0 ? buttonParameters : {}),
               ...(snapGrammarHandler
@@ -773,9 +905,12 @@ class SnapProcessor extends BaseProcessor {
               const [xStr, yStr] = gridPositionStr.split(',');
               const gridX = parseInt(xStr, 10);
               const gridY = parseInt(yStr, 10);
+              const { spanX, spanY } = parseSnapSpan(btnRow.GridSpan);
 
               // Set button x,y properties (critical for metrics!)
               if (!isNaN(gridX) && !isNaN(gridY)) {
+                if (spanX > 1) button.columnSpan = spanX;
+                if (spanY > 1) button.rowSpan = spanY;
                 button.x = gridX;
                 button.y = gridY;
 
@@ -808,22 +943,28 @@ class SnapProcessor extends BaseProcessor {
                 }
               }
 
-              // Place button in grid if within bounds and coordinates are valid
+              // Place button in grid if within bounds and coordinates are valid.
+              // Spanned cells are filled as well when they fit in the layout.
+              const rows = pageGrid.length;
+              const cols = pageGrid[0] ? pageGrid[0].length : 0;
               if (
                 !isNaN(gridX) &&
                 !isNaN(gridY) &&
                 gridX >= 0 &&
                 gridY >= 0 &&
-                gridY < 10 &&
-                gridX < 10 &&
-                pageGrid[gridY] &&
-                pageGrid[gridY][gridX] === null
+                gridY < rows &&
+                gridX < cols
               ) {
                 // Generate clone_id for button at this position
-                const rows = pageGrid.length;
-                const cols = pageGrid[0] ? pageGrid[0].length : 10;
                 button.clone_id = generateCloneId(rows, cols, gridY, gridX, button.label);
-                pageGrid[gridY][gridX] = button;
+                for (let r = gridY; r < Math.min(rows, gridY + spanY); r++) {
+                  const row = pageGrid[r];
+                  for (let c = gridX; c < Math.min(cols, gridX + spanX); c++) {
+                    if (row && row[c] === null) {
+                      row[c] = button;
+                    }
+                  }
+                }
               }
             }
           }
@@ -865,6 +1006,31 @@ class SnapProcessor extends BaseProcessor {
           if (cloneIds.length > 0) {
             currentPage.clone_ids = cloneIds;
           }
+        }
+      }
+
+      // Expose page images in the OBF-compatible shape (mirrors TouchChat/Grid3).
+      for (const page of Object.values(tree.pages)) {
+        const assets = new Map<string, SnapImageAsset>();
+        const pageLevelAssets = pageImageAssets.get(page.id);
+        if (pageLevelAssets) {
+          pageLevelAssets.forEach((asset, id) => assets.set(id, asset));
+        }
+        for (const button of page.buttons) {
+          const imageId = button.parameters?.image_id;
+          if (typeof imageId !== 'string') continue;
+          const asset = imageAssetsByIdentifier.get(imageId);
+          if (asset) assets.set(asset.id, asset);
+        }
+        if (assets.size > 0) {
+          page.images = Array.from(assets.values()).map((asset) => ({
+            id: asset.id,
+            content_type: asset.contentType,
+            width: asset.width,
+            height: asset.height,
+            path: `${asset.id}.${asset.extension}`,
+            data: asset.dataUrl,
+          }));
         }
       }
 

@@ -16,14 +16,13 @@ import {
   SqliteOpenResult,
 } from '../../utils/sqlite';
 
-// Minimal Snap helpers (stubs) to align with processors/<engine>/helpers pattern
+// Minimal Snap helpers to align with processors/<engine>/helpers pattern
 // NOTE: Snap files can store different types of image data in PageSetData:
-// - PNG/JPEG binaries: Actual images that can be displayed
+// - Standard image formats (PNG/JPEG/GIF/WebP/BMP/SVG): loaded onto buttons and pages
 // - Vector graphics: Custom format (d7 cd c6 9a) requiring rendering engine
 //
-// We extract PNG/JPEG images but skip vector graphics (requires renderer).
-// NOTE: Snap buttons currently do not populate resolvedImageEntry; these helpers
-// therefore return empty collections until image resolution is implemented.
+// Snap buttons populate resolvedImageEntry with the embedded PageSetData identifier
+// (or the SYM:<id> reference for resolved external symbols).
 
 async function collectFiles(
   root: string,
@@ -86,12 +85,9 @@ export function getAllowedImageEntries(tree: AACTree): Set<string> {
       if (btn.parameters?.image_id && typeof btn.parameters.image_id === 'string') {
         out.add(btn.parameters.image_id);
       }
-      // Also add resolvedImageEntry if it's a symbol identifier
+      // Also include the resolved image identifier/data URL.
       if (btn.resolvedImageEntry && typeof btn.resolvedImageEntry === 'string') {
-        const entry = btn.resolvedImageEntry;
-        if (entry.startsWith('SYM:')) {
-          out.add(entry);
-        }
+        out.add(btn.resolvedImageEntry);
       }
     });
   });
